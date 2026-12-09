@@ -1,4 +1,4 @@
-name: Build APK WISmu 4.10 - Stabilitas Agenda
+name: Build APK WISmu 4.10 - Fix Maven 429
 on:
   workflow_dispatch:
     inputs:
@@ -8,6 +8,9 @@ on:
         default: false
 permissions:
   contents: read
+concurrency:
+  group: wismu-410-apk-${{ github.ref }}
+  cancel-in-progress: false
 jobs:
   android:
     runs-on: ubuntu-24.04
@@ -50,6 +53,8 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
+          cache-dependency-path: WISmu_4_10_APK_Source.zip
       - name: Locate Android SDK and install required components
         run: |
           set -Eeuo pipefail
@@ -166,13 +171,55 @@ jobs:
             echo "WISMU_DEBUG_KEYSTORE=$key" >> "$GITHUB_ENV"
             echo 'mode=persistent' >> "$GITHUB_OUTPUT"
           fi
-      - name: Assemble debug APK with Gradle
+      - name: Assemble debug APK with Gradle (Maven 429 recovery)
         run: |
           set -Eeuo pipefail
-          trap 'echo "::error::Gradle APK compilation failed at line $LINENO (exit $?)"' ERR
           test -x "$WISMU_GRADLE"
           cd "$WISMU_SOURCE/finalpkg/01_GITHUB_SOURCE_ALL/WISmu"
-          "$WISMU_GRADLE" --no-daemon --console=plain :app:assembleDebug -PadminOpaqueJniDir="$RUNNER_TEMP/wismu-admin-jni" --stacktrace 2>&1 | tee "$RUNNER_TEMP/wismu-gradle-build.log"
+          original_settings="$RUNNER_TEMP/wismu-settings-original.gradle"
+          cp settings.gradle "$original_settings"
+          trap 'cp "$original_settings" settings.gradle' EXIT
+          log="$RUNNER_TEMP/wismu-gradle-build.log"
+          : > "$log"
+          # Google Maven remains first; use Google Cloud's documented Maven Central
+          # mirror before direct Central. Retry on network failures only.
+          for attempt in 1 2 3; do
+            case "$attempt" in
+              1) mirror='https://maven-central.storage-download.googleapis.com/maven2/' ;;
+              2) mirror='https://maven-central-eu.storage-download.googleapis.com/maven2/' ;;
+              3) mirror='' ;;
+            esac
+            cp "$original_settings" settings.gradle
+            if [[ -n "$mirror" ]]; then
+              python3 - "$mirror" <<'PY_REPOS'
+          from pathlib import Path
+          import sys
+          p = Path('settings.gradle')
+          text = p.read_text(encoding='utf-8')
+          assert text.count('mavenCentral()') == 2, 'Unexpected source repository configuration'
+          p.write_text(text.replace('mavenCentral()', "maven { url = uri('" + sys.argv[1] + "') }; mavenCentral()"), encoding='utf-8')
+          PY_REPOS
+            fi
+            attempt_log="$RUNNER_TEMP/wismu-gradle-attempt-$attempt.log"
+            printf '\n=== Attempt %s/3; Maven: %s ===\n' "$attempt" "${mirror:-direct Maven Central}" | tee -a "$log"
+            if "$WISMU_GRADLE" --no-daemon --console=plain --max-workers=2 :app:assembleDebug -PadminOpaqueJniDir="$RUNNER_TEMP/wismu-admin-jni" --stacktrace 2>&1 | tee -a "$log" "$attempt_log"; then
+              echo 'Gradle build succeeded.' | tee -a "$log"
+              exit 0
+            else
+              rc=$?
+            fi
+            if ! grep -Eiq 'status code (429|500|502|503|504)([^0-9]|$)|Too Many Requests|Read timed out|Connect timed out|Connection reset|Connection refused|Temporary failure in name resolution|UnknownHostException|SocketTimeoutException' "$attempt_log"; then
+              echo '::error::Gradle failed for a reason other than a recognized transient download error. See wismu-gradle-build.log.'
+              exit "$rc"
+            fi
+            if [[ "$attempt" == 3 ]]; then
+              echo '::error::Gradle dependency downloads still failing after three attempts. See wismu-gradle-build.log.'
+              exit "$rc"
+            fi
+            echo "::warning::Transient dependency download failure on attempt $attempt; retrying with another Maven endpoint."
+            sleep "$((attempt * 30))"
+          done
+          exit 1
       - name: Locate, verify and stage APK
         id: stage
         working-directory: .
