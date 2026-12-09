@@ -1,0 +1,132 @@
+name: Build APK WISmu 4.7 Ringan
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Extract and verify compact source
+        run: |
+          set -euo pipefail
+          payload="$GITHUB_WORKSPACE/WISmu_4_7_APK_Source.zip"
+          test -s "$payload"
+          printf '%s  %s\n' 'c025ae272c72888f4864679b4821cc3c4a241491d6353e7540df897268ddc64d' "$payload" | sha256sum --check -
+          source="$RUNNER_TEMP/wismu-source"
+          mkdir -p "$source"
+          unzip -q "$payload" -d "$source"
+          cd "$source"
+          sha256sum --check validation/asset.sha256
+          test -f finalpkg/01_GITHUB_SOURCE_ALL/WISmu/settings.gradle
+          test -f scripts/release-version-code.gradle
+          test -f scripts/release_policy.json
+          test -f tests/crypto/opaque-ke-upstream-patched-feasibility/Cargo.lock
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+      - name: Install Android SDK components
+        run: sdkmanager --install 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.2.12479018'
+      - name: Build original ADMIN OPAQUE native libraries
+        working-directory: .
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+          rustup toolchain install 1.88.0 --profile minimal
+          rustup target add --toolchain 1.88.0 aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+          export RUSTUP_TOOLCHAIN=1.88.0
+          cd "$RUNNER_TEMP/wismu-source"
+          bash tools/wismu-admin/build-jni.sh "$RUNNER_TEMP/wismu-admin-jni"
+      - name: Assemble signed debug APK
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/wismu-source/finalpkg/01_GITHUB_SOURCE_ALL/WISmu"
+          gradle --no-daemon :app:assembleDebug -PadminOpaqueJniDir="$RUNNER_TEMP/wismu-admin-jni" --stacktrace
+      - name: Locate, verify and stage APK
+        id: stage
+        working-directory: .
+        run: |
+          set -euo pipefail
+          project="$RUNNER_TEMP/wismu-source/finalpkg/01_GITHUB_SOURCE_ALL/WISmu"
+          output="$project/app/build/outputs/apk/debug"
+          if [[ ! -d "$output" ]]; then
+            echo "::error::Gradle APK output directory not found: $output"
+            exit 1
+          fi
+          mapfile -d '' -t apks < <(find "$output" -type f -name '*.apk' -print0)
+          if [[ ${#apks[@]} -ne 1 ]]; then
+            echo "::error::Expected one debug APK, found ${#apks[@]} in $output"
+            find "$output" -maxdepth 5 -type f -print
+            exit 1
+          fi
+          apk="${apks[0]}"
+          test -s "$apk"
+          echo "Located APK: $apk"
+          stage="$RUNNER_TEMP/wismu-modern47-apk-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir -p "$stage"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          "$tools/apksigner" verify --verbose "$apk"
+          "$tools/aapt" dump badging "$apk" > "$stage/apk-info.txt"
+          grep -F "package: name='id.wismu.app.debug'" "$stage/apk-info.txt"
+          unzip -p "$apk" assets/WISMU_OFFLINE.html | cmp - "$project/app/src/main/assets/WISMU_OFFLINE.html"
+          unzip -Z1 "$apk" > "$stage/apk-entries.txt"
+          for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+            grep -Fx "lib/$abi/libwismu_admin_opaque.so" "$stage/apk-entries.txt"
+          done
+          rm "$stage/apk-entries.txt"
+          name=WISmu_Modern_4_7_Stabilitas.apk
+          cp "$apk" "$stage/$name"
+          (
+            cd "$stage"
+            sha256sum "$name" > SHA256SUMS.txt
+            sha256sum --check SHA256SUMS.txt
+          )
+          test -s "$stage/$name"
+          test -s "$stage/apk-info.txt"
+          test -s "$stage/SHA256SUMS.txt"
+          ls -lh "$stage"
+          printf 'directory=%s\n' "$stage" >> "$GITHUB_OUTPUT"
+      - name: Upload verified APK (required)
+        id: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: WISmu_Modern_4_7_APK
+          path: |
+            ${{ steps.stage.outputs.directory }}/WISmu_Modern_4_7_Stabilitas.apk
+            ${{ steps.stage.outputs.directory }}/apk-info.txt
+            ${{ steps.stage.outputs.directory }}/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+      - name: Confirm artifact upload
+        working-directory: .
+        env:
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$ARTIFACT_ID" || -z "$ARTIFACT_URL" ]]; then
+            echo '::error::APK artifact upload returned no artifact ID or URL.'
+            exit 1
+          fi
+          {
+            echo '## WISmu Modern 4.7 APK'
+            echo ''
+            echo "[Download APK artifact]($ARTIFACT_URL)"
+            echo ''
+            echo "Artifact ID: $ARTIFACT_ID"
+            echo ''
+            echo 'Extract WISmu_Modern_4_7_Stabilitas.apk from the ZIP.'
+            echo 'Debug-signed test build (id.wismu.app.debug), not an official release.'
+          } >> "$GITHUB_STEP_SUMMARY"
