@@ -1,6 +1,11 @@
-name: Build APK WISmu 4.8 - Kalender HP
+name: Build APK WISmu 4.10 - Stabilitas Agenda
 on:
   workflow_dispatch:
+    inputs:
+      require_persistent_signing:
+        description: 'Wajibkan keystore debug tetap dari GitHub Secret'
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -23,12 +28,12 @@ jobs:
         run: |
           set -Eeuo pipefail
           trap 'echo "::error::Extract failed at line $LINENO (exit $?)"' ERR
-          payload="$GITHUB_WORKSPACE/WISmu_4_8_APK_Source.zip"
+          payload="$GITHUB_WORKSPACE/WISmu_4_10_APK_Source.zip"
           if [[ ! -s "$payload" ]]; then
-            echo "::error::Upload WISmu_4_8_APK_Source.zip to the repository root (do not extract it)."
+            echo "::error::Upload WISmu_4_10_APK_Source.zip to the repository root (do not extract it)."
             exit 1
           fi
-          printf '%s  %s\n' 'ef7779c7e20a60d632414c6ca0bae5ac4d00f80b3dd203bbd9fa3c64cece39ed' "$payload" | sha256sum --check -
+          printf '%s  %s\n' '868c3b6d4dc609e25ef90a37e3314a2f74c9d28427384ca68a6eb2367d8db9b3' "$payload" | sha256sum --check -
           source="$RUNNER_TEMP/wismu-source"
           mkdir -p "$source"
           unzip -q "$payload" -d "$source"
@@ -138,6 +143,29 @@ jobs:
           for abi in arm64-v8a armeabi-v7a x86 x86_64; do
             test -s "$RUNNER_TEMP/wismu-admin-jni/$abi/libwismu_admin_opaque.so"
           done
+      - name: Restore private debug signing key (optional)
+        id: signing
+        env:
+          DEBUG_KEY_B64: ${{ secrets.WISMU_DEBUG_KEYSTORE_B64 }}
+          REQUIRE_PERSISTENT: ${{ inputs.require_persistent_signing }}
+        run: |
+          set -Eeuo pipefail
+          if [[ -z "$DEBUG_KEY_B64" ]]; then
+            if [[ "$REQUIRE_PERSISTENT" == 'true' ]]; then
+              echo '::error::WISMU_DEBUG_KEYSTORE_B64 is required but not configured.'
+              exit 1
+            fi
+            echo '::warning::No persistent key configured. This APK uses a temporary runner debug key; upgrade compatibility is NOT guaranteed.'
+            echo 'mode=temporary' >> "$GITHUB_OUTPUT"
+          else
+            umask 077
+            key="$RUNNER_TEMP/wismu-private-debug.keystore"
+            printf '%s' "$DEBUG_KEY_B64" | base64 --decode > "$key"
+            test -s "$key"
+            keytool -list -keystore "$key" -storepass android -alias androiddebugkey >/dev/null
+            echo "WISMU_DEBUG_KEYSTORE=$key" >> "$GITHUB_ENV"
+            echo 'mode=persistent' >> "$GITHUB_OUTPUT"
+          fi
       - name: Assemble debug APK with Gradle
         run: |
           set -Eeuo pipefail
@@ -165,11 +193,11 @@ jobs:
           apk="${apks[0]}"
           test -s "$apk"
           echo "Located APK: $apk"
-          stage="$RUNNER_TEMP/wismu-modern48-apk-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          stage="$RUNNER_TEMP/wismu-modern410-apk-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           mkdir -p "$stage"
           tools="$ANDROID_HOME/build-tools/35.0.0"
-          "$tools/apksigner" verify --verbose "$apk"
-          "$tools/aapt" dump badging "$apk" > "$stage/apk-info.txt"
+          "$tools/apksigner" verify --verbose --print-certs "$apk" > "$stage/apk-info.txt"
+          "$tools/aapt" dump badging "$apk" >> "$stage/apk-info.txt"
           grep -F "package: name='id.wismu.app.debug'" "$stage/apk-info.txt"
           unzip -p "$apk" assets/WISMU_OFFLINE.html | cmp - "$project/app/src/main/assets/WISMU_OFFLINE.html"
           unzip -Z1 "$apk" > "$stage/apk-entries.txt"
@@ -177,7 +205,7 @@ jobs:
             grep -Fx "lib/$abi/libwismu_admin_opaque.so" "$stage/apk-entries.txt"
           done
           rm "$stage/apk-entries.txt"
-          name=WISmu_Modern_4_8_Kalender_HP.apk
+          name=WISmu_Modern_4_10_Stabilitas_Agenda.apk
           cp "$apk" "$stage/$name"
           (
             cd "$stage"
@@ -193,9 +221,9 @@ jobs:
         id: upload
         uses: actions/upload-artifact@v6
         with:
-          name: WISmu_Modern_4_8_APK
+          name: WISmu_Modern_4_10_APK
           path: |
-            ${{ steps.stage.outputs.directory }}/WISmu_Modern_4_8_Kalender_HP.apk
+            ${{ steps.stage.outputs.directory }}/WISmu_Modern_4_10_Stabilitas_Agenda.apk
             ${{ steps.stage.outputs.directory }}/apk-info.txt
             ${{ steps.stage.outputs.directory }}/SHA256SUMS.txt
           if-no-files-found: error
@@ -206,6 +234,7 @@ jobs:
         env:
           ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
           ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
         run: |
           set -Eeuo pipefail
           if [[ -z "$ARTIFACT_ID" || -z "$ARTIFACT_URL" ]]; then
@@ -213,14 +242,15 @@ jobs:
             exit 1
           fi
           {
-            echo '## WISmu Modern 4.8 APK'
+            echo '## WISmu Modern 4.10 APK'
             echo ''
             echo "[Download APK artifact]($ARTIFACT_URL)"
             echo ''
             echo "Artifact ID: $ARTIFACT_ID"
             echo ''
-            echo 'Extract WISmu_Modern_4_8_Kalender_HP.apk from the ZIP.'
+            echo 'Extract WISmu_Modern_4_10_Stabilitas_Agenda.apk from the ZIP.'
             echo 'Debug-signed test build (id.wismu.app.debug), not an official release.'
+            echo "Signing: $SIGNING_MODE. Compare signer SHA-256 in apk-info.txt before updating."
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Record failed build context
         if: failure()
@@ -237,3 +267,6 @@ jobs:
             ${{ runner.temp }}/wismu-gradle-build.log
           if-no-files-found: error
           retention-days: 7
+      - name: Remove private debug signing material
+        if: always()
+        run: rm -f "$RUNNER_TEMP/wismu-private-debug.keystore"
