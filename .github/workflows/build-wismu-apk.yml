@@ -1,4 +1,4 @@
-name: Build APK WISmu 4.7 - Fix 127
+name: Build APK WISmu 4.8 - Kalender HP
 on:
   workflow_dispatch:
 permissions:
@@ -23,12 +23,12 @@ jobs:
         run: |
           set -Eeuo pipefail
           trap 'echo "::error::Extract failed at line $LINENO (exit $?)"' ERR
-          payload="$GITHUB_WORKSPACE/WISmu_4_7_APK_Source.zip"
+          payload="$GITHUB_WORKSPACE/WISmu_4_8_APK_Source.zip"
           if [[ ! -s "$payload" ]]; then
-            echo "::error::Upload WISmu_4_7_APK_Source.zip to the repository root (do not extract it)."
+            echo "::error::Upload WISmu_4_8_APK_Source.zip to the repository root (do not extract it)."
             exit 1
           fi
-          printf '%s  %s\n' 'c025ae272c72888f4864679b4821cc3c4a241491d6353e7540df897268ddc64d' "$payload" | sha256sum --check -
+          printf '%s  %s\n' 'ef7779c7e20a60d632414c6ca0bae5ac4d00f80b3dd203bbd9fa3c64cece39ed' "$payload" | sha256sum --check -
           source="$RUNNER_TEMP/wismu-source"
           mkdir -p "$source"
           unzip -q "$payload" -d "$source"
@@ -165,7 +165,7 @@ jobs:
           apk="${apks[0]}"
           test -s "$apk"
           echo "Located APK: $apk"
-          stage="$RUNNER_TEMP/wismu-modern47-apk-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          stage="$RUNNER_TEMP/wismu-modern48-apk-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           mkdir -p "$stage"
           tools="$ANDROID_HOME/build-tools/35.0.0"
           "$tools/apksigner" verify --verbose "$apk"
@@ -177,7 +177,7 @@ jobs:
             grep -Fx "lib/$abi/libwismu_admin_opaque.so" "$stage/apk-entries.txt"
           done
           rm "$stage/apk-entries.txt"
-          name=WISmu_Modern_4_7_Stabilitas.apk
+          name=WISmu_Modern_4_8_Kalender_HP.apk
           cp "$apk" "$stage/$name"
           (
             cd "$stage"
@@ -193,9 +193,9 @@ jobs:
         id: upload
         uses: actions/upload-artifact@v6
         with:
-          name: WISmu_Modern_4_7_APK
+          name: WISmu_Modern_4_8_APK
           path: |
-            ${{ steps.stage.outputs.directory }}/WISmu_Modern_4_7_Stabilitas.apk
+            ${{ steps.stage.outputs.directory }}/WISmu_Modern_4_8_Kalender_HP.apk
             ${{ steps.stage.outputs.directory }}/apk-info.txt
             ${{ steps.stage.outputs.directory }}/SHA256SUMS.txt
           if-no-files-found: error
@@ -213,13 +213,13 @@ jobs:
             exit 1
           fi
           {
-            echo '## WISmu Modern 4.7 APK'
+            echo '## WISmu Modern 4.8 APK'
             echo ''
             echo "[Download APK artifact]($ARTIFACT_URL)"
             echo ''
             echo "Artifact ID: $ARTIFACT_ID"
             echo ''
-            echo 'Extract WISmu_Modern_4_7_Stabilitas.apk from the ZIP.'
+            echo 'Extract WISmu_Modern_4_8_Kalender_HP.apk from the ZIP.'
             echo 'Debug-signed test build (id.wismu.app.debug), not an official release.'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Record failed build context
