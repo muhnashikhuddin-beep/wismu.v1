@@ -1,4 +1,4 @@
-name: Build APK WISmu 4.7 Ringan
+name: Build APK WISmu 4.7 - Fix 127
 on:
   workflow_dispatch:
 permissions:
@@ -6,19 +6,28 @@ permissions:
 jobs:
   android:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
+    env:
+      NDK_VERSION: '27.2.12479018'
+      GRADLE_VERSION: '8.13'
+      WISMU_RUST_VERSION: '1.88.0'
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Extract and verify compact source
+      - name: Extract and verify source ZIP
         run: |
-          set -euo pipefail
+          set -Eeuo pipefail
+          trap 'echo "::error::Extract failed at line $LINENO (exit $?)"' ERR
           payload="$GITHUB_WORKSPACE/WISmu_4_7_APK_Source.zip"
-          test -s "$payload"
+          if [[ ! -s "$payload" ]]; then
+            echo "::error::Upload WISmu_4_7_APK_Source.zip to the repository root (do not extract it)."
+            exit 1
+          fi
           printf '%s  %s\n' 'c025ae272c72888f4864679b4821cc3c4a241491d6353e7540df897268ddc64d' "$payload" | sha256sum --check -
           source="$RUNNER_TEMP/wismu-source"
           mkdir -p "$source"
@@ -28,36 +37,119 @@ jobs:
           test -f finalpkg/01_GITHUB_SOURCE_ALL/WISmu/settings.gradle
           test -f scripts/release-version-code.gradle
           test -f scripts/release_policy.json
+          test -f tools/wismu-admin/build-jni.sh
           test -f tests/crypto/opaque-ke-upstream-patched-feasibility/Cargo.lock
-      - uses: actions/setup-java@v4
+          echo "WISMU_SOURCE=$source" >> "$GITHUB_ENV"
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.13'
-      - name: Install Android SDK components
-        run: sdkmanager --install 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.2.12479018'
-      - name: Build original ADMIN OPAQUE native libraries
-        working-directory: .
+      - name: Locate Android SDK and install required components
         run: |
-          set -euo pipefail
-          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
-          rustup toolchain install 1.88.0 --profile minimal
-          rustup target add --toolchain 1.88.0 aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
-          export RUSTUP_TOOLCHAIN=1.88.0
-          cd "$RUNNER_TEMP/wismu-source"
-          bash tools/wismu-admin/build-jni.sh "$RUNNER_TEMP/wismu-admin-jni"
-      - name: Assemble signed debug APK
+          set -Eeuo pipefail
+          trap 'echo "::error::Android SDK step failed at line $LINENO (exit $?)"' ERR
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [[ ! -d "$sdk" ]]; then
+            sdk=/usr/local/lib/android/sdk
+          fi
+          manager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$manager" ]]; then
+            manager="$(command -v sdkmanager || true)"
+          fi
+          if [[ ! -x "$manager" && -d "$sdk/cmdline-tools" ]]; then
+            manager="$(find "$sdk/cmdline-tools" -type f -name sdkmanager -executable -print -quit)"
+          fi
+          if [[ ! -x "$manager" ]]; then
+            echo "::error::Android sdkmanager not found under $sdk or PATH."
+            exit 1
+          fi
+          export ANDROID_HOME="$sdk" ANDROID_SDK_ROOT="$sdk"
+          echo "SDK: $sdk"
+          echo "SDK manager: $manager"
+          java -version
+          "$manager" --sdk_root="$sdk" --version
+          "$manager" --sdk_root="$sdk" --install 'platforms;android-35' 'build-tools;35.0.0' "ndk;$NDK_VERSION"
+          ndk="$sdk/ndk/$NDK_VERSION"
+          llvm="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -f "$sdk/platforms/android-35/android.jar"
+          test -x "$sdk/build-tools/35.0.0/apksigner"
+          test -x "$sdk/build-tools/35.0.0/aapt"
+          for tool in aarch64-linux-android24-clang armv7a-linux-androideabi24-clang i686-linux-android24-clang x86_64-linux-android24-clang llvm-strip; do
+            if [[ ! -x "$llvm/$tool" ]]; then
+              echo "::error::Required NDK executable missing: $llvm/$tool"
+              exit 1
+            fi
+          done
+          {
+            echo "ANDROID_HOME=$sdk"
+            echo "ANDROID_SDK_ROOT=$sdk"
+            echo "ANDROID_NDK_HOME=$ndk"
+            echo "ANDROID_NDK_ROOT=$ndk"
+          } >> "$GITHUB_ENV"
+          echo "$sdk/platform-tools" >> "$GITHUB_PATH"
+          echo "$(dirname "$manager")" >> "$GITHUB_PATH"
+      - name: Install and verify Gradle 8.13
         run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/wismu-source/finalpkg/01_GITHUB_SOURCE_ALL/WISmu"
-          gradle --no-daemon :app:assembleDebug -PadminOpaqueJniDir="$RUNNER_TEMP/wismu-admin-jni" --stacktrace
+          set -Eeuo pipefail
+          trap 'echo "::error::Gradle setup failed at line $LINENO (exit $?)"' ERR
+          # Explicit installation: no wrapper JAR or setup-gradle cache required.
+          dir="$RUNNER_TEMP/wismu-gradle"
+          mkdir -p "$dir"
+          cd "$dir"
+          name="gradle-$GRADLE_VERSION-bin.zip"
+          base="https://services.gradle.org/distributions/$name"
+          curl --fail --location --retry 3 --connect-timeout 30 "$base" -o "$name"
+          curl --fail --location --retry 3 --connect-timeout 30 "$base.sha256" -o "$name.sha256"
+          expected="$(tr -d '[:space:]' < "$name.sha256")"
+          [[ "$expected" =~ ^[0-9a-fA-F]{64}$ ]]
+          printf '%s  %s\n' "$expected" "$name" | sha256sum --check -
+          unzip -q "$name"
+          gradle_bin="$dir/gradle-$GRADLE_VERSION/bin/gradle"
+          test -x "$gradle_bin"
+          "$gradle_bin" --version
+          echo "WISMU_GRADLE=$gradle_bin" >> "$GITHUB_ENV"
+      - name: Set up Rust for Android native libraries
+        run: |
+          set -Eeuo pipefail
+          trap 'echo "::error::Rust setup failed at line $LINENO (exit $?)"' ERR
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --fail --location --retry 3 --connect-timeout 30 https://sh.rustup.rs -o "$RUNNER_TEMP/wismu-rustup-init.sh"
+            bash "$RUNNER_TEMP/wismu-rustup-init.sh" -y --profile minimal --default-toolchain none --no-modify-path
+          fi
+          command -v rustup
+          command -v cargo
+          rustup toolchain install "$WISMU_RUST_VERSION" --profile minimal
+          rustup target add --toolchain "$WISMU_RUST_VERSION" aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+          export RUSTUP_TOOLCHAIN="$WISMU_RUST_VERSION"
+          cargo --version
+          rustc --version
+          echo "$(dirname "$(command -v cargo)")" >> "$GITHUB_PATH"
+          echo "RUSTUP_TOOLCHAIN=$WISMU_RUST_VERSION" >> "$GITHUB_ENV"
+      - name: Build original ADMIN OPAQUE libraries (four ABIs)
+        run: |
+          set -Eeuo pipefail
+          trap 'echo "::error::Native ADMIN build failed at line $LINENO (exit $?)"' ERR
+          command -v cargo
+          test -d "$ANDROID_NDK_HOME"
+          cd "$WISMU_SOURCE"
+          bash -x tools/wismu-admin/build-jni.sh "$RUNNER_TEMP/wismu-admin-jni" 2>&1 | tee "$RUNNER_TEMP/wismu-native-build.log"
+          for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+            test -s "$RUNNER_TEMP/wismu-admin-jni/$abi/libwismu_admin_opaque.so"
+          done
+      - name: Assemble debug APK with Gradle
+        run: |
+          set -Eeuo pipefail
+          trap 'echo "::error::Gradle APK compilation failed at line $LINENO (exit $?)"' ERR
+          test -x "$WISMU_GRADLE"
+          cd "$WISMU_SOURCE/finalpkg/01_GITHUB_SOURCE_ALL/WISmu"
+          "$WISMU_GRADLE" --no-daemon --console=plain :app:assembleDebug -PadminOpaqueJniDir="$RUNNER_TEMP/wismu-admin-jni" --stacktrace 2>&1 | tee "$RUNNER_TEMP/wismu-gradle-build.log"
       - name: Locate, verify and stage APK
         id: stage
         working-directory: .
         run: |
-          set -euo pipefail
+          set -Eeuo pipefail
           project="$RUNNER_TEMP/wismu-source/finalpkg/01_GITHUB_SOURCE_ALL/WISmu"
           output="$project/app/build/outputs/apk/debug"
           if [[ ! -d "$output" ]]; then
@@ -99,7 +191,7 @@ jobs:
           printf 'directory=%s\n' "$stage" >> "$GITHUB_OUTPUT"
       - name: Upload verified APK (required)
         id: upload
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: WISmu_Modern_4_7_APK
           path: |
@@ -115,7 +207,7 @@ jobs:
           ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
           ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
         run: |
-          set -euo pipefail
+          set -Eeuo pipefail
           if [[ -z "$ARTIFACT_ID" || -z "$ARTIFACT_URL" ]]; then
             echo '::error::APK artifact upload returned no artifact ID or URL.'
             exit 1
@@ -130,3 +222,18 @@ jobs:
             echo 'Extract WISmu_Modern_4_7_Stabilitas.apk from the ZIP.'
             echo 'Debug-signed test build (id.wismu.app.debug), not an official release.'
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Record failed build context
+        if: failure()
+        run: |
+          printf '%s\n' 'Build failed. This is a diagnostic report, NOT an APK.' "Run: $GITHUB_RUN_ID / attempt $GITHUB_RUN_ATTEMPT" 'Open the first red step in the android job for the exact error.' > "$RUNNER_TEMP/wismu-build-error.txt"
+      - name: Upload diagnostic logs if build fails
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: WISmu_Build_Error_Logs
+          path: |
+            ${{ runner.temp }}/wismu-build-error.txt
+            ${{ runner.temp }}/wismu-native-build.log
+            ${{ runner.temp }}/wismu-gradle-build.log
+          if-no-files-found: error
+          retention-days: 7
